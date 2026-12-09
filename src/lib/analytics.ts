@@ -17,6 +17,10 @@ export interface MeetingAnalytics {
   actionCount: number;
   completedActionCount: number;
   highlightCount: number;
+  clarityScore: number;
+  sentiment: "Positive" | "Balanced" | "Risk-Alert";
+  fillerWordsCount: number;
+  balanceAdvice: string;
 }
 
 export function computeMeetingStats(meeting: Meeting): MeetingAnalytics {
@@ -25,10 +29,23 @@ export function computeMeetingStats(meeting: Meeting): MeetingAnalytics {
     { label: string; words: number; lines: number }
   >();
   let totalWords = 0;
+  let fillerWordsCount = 0;
+  let positiveHits = 0;
+  let riskHits = 0;
+
+  const fillerRe = /\b(um+|uh+|ah+|basically|literally|like)\b/gi;
+  const posRe =
+    /\b(great|awesome|agreed|on track|approved|ready|good|clean|fast|ship)\b/gi;
+  const riskRe =
+    /\b(bug|crash|slip|delay|blocker|problem|risk|issue|concern|fail)\b/gi;
 
   for (const line of meeting.transcript) {
     const words = line.text.trim().split(/\s+/).filter(Boolean).length;
     totalWords += words;
+    fillerWordsCount += (line.text.match(fillerRe) || []).length;
+    positiveHits += (line.text.match(posRe) || []).length;
+    riskHits += (line.text.match(riskRe) || []).length;
+
     const prev = counts.get(line.speakerId) || {
       label: line.speakerLabel,
       words: 0,
@@ -55,14 +72,45 @@ export function computeMeetingStats(meeting: Meeting): MeetingAnalytics {
   const wpm = totalWords > 0 ? Math.round(totalWords / minutes) : 0;
 
   const actionItems = meeting.notes?.actionItems || [];
+  const decisionCount = meeting.notes?.decisions.length || 0;
+  const topSpeakerShare =
+    speakerStats.length > 1
+      ? Math.max(...speakerStats.map((s) => s.percentage))
+      : 100;
+
+  const balanceAdvice =
+    speakerStats.length <= 1
+      ? "Single speaker captured"
+      : topSpeakerShare > 75
+      ? "Monologue alert — encourage guest turn-taking"
+      : "Healthy interactive dialogue";
+
+  let clarityScore = 50;
+  if (totalWords > 20) clarityScore += 15;
+  if (decisionCount > 0) clarityScore += 15;
+  if (actionItems.length > 0) clarityScore += 15;
+  if (speakerStats.length > 1 && topSpeakerShare <= 75) clarityScore += 5;
+  clarityScore = Math.min(99, clarityScore);
+
+  const sentiment: MeetingAnalytics["sentiment"] =
+    riskHits > positiveHits
+      ? "Risk-Alert"
+      : positiveHits >= 2
+      ? "Positive"
+      : "Balanced";
+
   return {
     totalWords,
     wpm,
     speakerStats,
-    decisionCount: meeting.notes?.decisions.length || 0,
+    decisionCount,
     actionCount: actionItems.length,
     completedActionCount: actionItems.filter((a) => a.completed).length,
     highlightCount: meeting.highlights.length,
+    clarityScore,
+    sentiment,
+    fillerWordsCount,
+    balanceAdvice,
   };
 }
 

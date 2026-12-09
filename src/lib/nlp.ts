@@ -7,9 +7,23 @@ import type {
   LiveRunningNotes,
   Meeting,
   MeetingNotes,
+  MeetingTemplateId,
   QAResponse,
+  TemplateSection,
   TranscriptLine,
 } from "./types";
+
+export const MEETING_TEMPLATES: Array<{
+  id: MeetingTemplateId;
+  label: string;
+  description: string;
+}> = [
+  { id: "general", label: "General Sync", description: "Summary, Decisions & Actions" },
+  { id: "sales", label: "Sales (MEDDIC)", description: "Pain Points, Budget & Objections" },
+  { id: "standup", label: "Tech Standup", description: "Done, Next & Blockers" },
+  { id: "interview", label: "Candidate Interview", description: "Strengths, Signals & Fit" },
+  { id: "one_on_one", label: "1-on-1 Check-in", description: "Wins, Feedback & Growth" },
+];
 
 function formatTranscriptForPrompt(lines: TranscriptLine[]): string {
   return lines
@@ -30,15 +44,31 @@ function safeParseJson<T>(raw: string): T | null {
   }
 }
 
-/** Agent 1: Cleaner Agent — normalizes transcription slips & punctuation */
-export function runCleanerAgent(lines: TranscriptLine[]): TranscriptLine[] {
+/** Agent 1: Cleaner Agent — normalizes transcription slips, filler words & custom glossary */
+export function runCleanerAgent(
+  lines: TranscriptLine[],
+  customGlossary?: string
+): TranscriptLine[] {
+  const glossaryTerms = (customGlossary || "Vinxa, Gnani, Velloe")
+    .split(",")
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 2);
+
   return lines
     .filter((l) => l.text.trim().length > 0)
     .map((l) => {
       let cleaned = l.text
         .trim()
         .replace(/\s+/g, " ")
-        .replace(/\b(um+|uh+|ah+)\b,?\s*/gi, "");
+        .replace(/\b(um+|uh+|ah+)\b,?\s*/gi, "")
+        .replace(/\b(vinsha|vinga|veneza|wingsha)\b/gi, "Vinxa")
+        .replace(/\b(gani's|ghani's)\b/gi, "Gnani's");
+
+      for (const term of glossaryTerms) {
+        const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        cleaned = cleaned.replace(new RegExp(`\\b${escaped}\\b`, "gi"), term);
+      }
+
       if (cleaned.length > 0) {
         cleaned = cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
       }
@@ -93,13 +123,104 @@ export function generateLiveRunningNotes(
   };
 }
 
+function buildTemplateSections(
+  templateId: MeetingTemplateId,
+  lines: TranscriptLine[],
+  decisions: CitedItem[],
+  actions: ActionItem[],
+  risks: CitedItem[]
+): TemplateSection[] {
+  if (templateId === "sales") {
+    const budgetHits = lines
+      .filter((l) => /\b(budget|pricing|price|cost|lakh|seat|tier|\$|₹)\b/i.test(l.text))
+      .map((l) => `${l.text} (${l.timestamp})`);
+    const painHits = lines
+      .filter((l) => /\b(problem|pain|issue|slip|bug|need|manual|slow|challenge)\b/i.test(l.text))
+      .map((l) => `${l.text} (${l.timestamp})`);
+    return [
+      {
+        heading: "Buyer Pain & Requirements",
+        bullets: painHits.length > 0 ? painHits : ["No explicit pain points flagged."],
+      },
+      {
+        heading: "Budget & Commercial Signals",
+        bullets: budgetHits.length > 0 ? budgetHits : ["No budget figures mentioned."],
+      },
+      {
+        heading: "Agreed Next Steps",
+        bullets: actions.map((a) => `${a.title} (${a.assignee})`),
+      },
+    ];
+  }
+
+  if (templateId === "standup") {
+    const doneHits = lines
+      .filter((l) => /\b(completed|finished|shipped|fixed|verified|on track|done)\b/i.test(l.text))
+      .map((l) => `${l.speakerLabel}: ${l.text} (${l.timestamp})`);
+    return [
+      {
+        heading: "Progress & Completed",
+        bullets: doneHits.length > 0 ? doneHits : ["Status updates shared in transcript."],
+      },
+      {
+        heading: "Blockers & Risks",
+        bullets:
+          risks.length > 0
+            ? risks.map((r) => `${r.text} (${r.timestamp})`)
+            : ["No active blockers reported."],
+      },
+      {
+        heading: "Today's Owners",
+        bullets: actions.map((a) => `${a.assignee}: ${a.title}`),
+      },
+    ];
+  }
+
+  if (templateId === "interview") {
+    return [
+      {
+        heading: "Candidate Signals & Highlights",
+        bullets: lines.slice(0, 3).map((l) => `${l.speakerLabel}: ${l.text} (${l.timestamp})`),
+      },
+      {
+        heading: "Concerns / Follow-Up Probes",
+        bullets:
+          risks.length > 0
+            ? risks.map((r) => `${r.text} (${r.timestamp})`)
+            : ["No concerns flagged."],
+      },
+      {
+        heading: "Panel Decision & Debrief Next Steps",
+        bullets: decisions.map((d) => `${d.text} (${d.timestamp})`),
+      },
+    ];
+  }
+
+  if (templateId === "one_on_one") {
+    return [
+      {
+        heading: "Wins & Momentum",
+        bullets: lines.slice(0, 2).map((l) => `${l.text} (${l.timestamp})`),
+      },
+      {
+        heading: "Coaching & Support Commitments",
+        bullets: actions.map((a) => `${a.title} — ${a.assignee}`),
+      },
+    ];
+  }
+
+  return [];
+}
+
 /** 8-Agent Pipeline: Cleaner -> 7 parallel specialist agents */
 export async function generateMeetingNotes(
   transcript: TranscriptLine[],
   title: string,
-  keys?: ApiKeysConfig
+  keys?: ApiKeysConfig,
+  templateId: MeetingTemplateId = "general",
+  customGlossary?: string
 ): Promise<MeetingNotes> {
-  const cleanedLines = runCleanerAgent(transcript);
+  const cleanedLines = runCleanerAgent(transcript, customGlossary);
   if (cleanedLines.length === 0) {
     return {
       summary: "No speech was captured during this session.",
@@ -198,7 +319,8 @@ Return ONLY valid JSON matching this schema. Cite exact timestamps (e.g. "00:00:
             parsed,
             cleanedLines,
             privacyStats.totalRedacted,
-            "gemini"
+            "gemini",
+            templateId
           );
         }
       }
@@ -246,7 +368,8 @@ Return ONLY valid JSON matching this schema. Cite exact timestamps (e.g. "00:00:
             parsed,
             cleanedLines,
             privacyStats.totalRedacted,
-            isGroq ? "groq" : "openai"
+            isGroq ? "groq" : "openai",
+            templateId
           );
         }
       }
@@ -255,7 +378,7 @@ Return ONLY valid JSON matching this schema. Cite exact timestamps (e.g. "00:00:
     }
   }
 
-  return await runLocalEightAgentPipeline(cleanedLines, title);
+  return await runLocalEightAgentPipeline(cleanedLines, title, templateId);
 }
 
 function attachLineRef(
@@ -271,7 +394,8 @@ function normalizeNotes(
   raw: Partial<MeetingNotes>,
   lines: TranscriptLine[],
   privacyRedactions: number,
-  provider: MeetingNotes["generatedBy"]
+  provider: MeetingNotes["generatedBy"],
+  templateId: MeetingTemplateId = "general"
 ): MeetingNotes {
   const attendees =
     raw.attendees && raw.attendees.length > 0
@@ -315,6 +439,20 @@ function normalizeNotes(
       dispatchedTo: [],
     })),
     privacyRedactions,
+    templateId,
+    templateSections: buildTemplateSections(
+      templateId,
+      lines,
+      raw.decisionItems || [],
+      (raw.actionItems || []).map((item) => ({
+        id: "tmp",
+        title: item.title,
+        assignee: item.assignee || "Team",
+        priority: "Medium",
+        completed: false,
+      })),
+      raw.risks || []
+    ),
     agentPipeline: [
       "Cleaner",
       "Summary",
@@ -333,7 +471,8 @@ function normalizeNotes(
 /** Runs the 7 specialist local agents in parallel after the Cleaner agent */
 async function runLocalEightAgentPipeline(
   lines: TranscriptLine[],
-  title: string
+  title: string,
+  templateId: MeetingTemplateId = "general"
 ): Promise<MeetingNotes> {
   const decisionRe =
     /\b(decided|decision|agree|agreed|approved|finalize|finalized|let's go with|we will use|locked in|confirmed|settled on|move the release|theek hai|final)\b/i;
@@ -533,7 +672,16 @@ async function runLocalEightAgentPipeline(
       : ""
   }`;
 
+  const templateSections = buildTemplateSections(
+    templateId,
+    lines,
+    decisionsResult,
+    actionsResult,
+    risksResult.risks
+  );
+
   return {
+    templateId,
     summary,
     attendees: speakersResult,
     agenda: topicsResult.agenda,
@@ -547,6 +695,7 @@ async function runLocalEightAgentPipeline(
     risks: risksResult.risks,
     openQuestions: risksResult.openQuestions,
     actionItems: actionsResult,
+    templateSections,
     privacyRedactions: privacyResult.totalRedacted,
     agentPipeline: [
       "Cleaner",

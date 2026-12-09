@@ -1,5 +1,21 @@
 export type AudioSourceMode = "mic" | "tab" | "both";
 
+export type MeetingTemplateId =
+  | "general"
+  | "sales"
+  | "standup"
+  | "interview"
+  | "one_on_one";
+
+export interface ScheduledCall {
+  id: string;
+  title: string;
+  timeLabel: string;
+  platform: "Vinxa Call" | "Google Meet" | "Zoom" | "MS Teams";
+  urlOrRoom: string;
+  templateId: MeetingTemplateId;
+}
+
 export type SpeakerRole = "speaker_1" | "speaker_2" | "speaker_3" | "remote";
 
 export interface TranscriptLine {
@@ -40,7 +56,7 @@ export interface ActionItem {
   lineId?: string;
   completed: boolean;
   dispatchedTo?: Array<{
-    provider: "jira" | "azure_devops" | "webhook";
+    provider: "jira" | "azure_devops" | "linear" | "notion" | "webhook";
     status: "sent" | "failed";
     sentAt: string;
     targetUrl?: string;
@@ -63,7 +79,13 @@ export interface LiveRunningNotes {
   updatedAt: string;
 }
 
+export interface TemplateSection {
+  heading: string;
+  bullets: string[];
+}
+
 export interface MeetingNotes {
+  templateId?: MeetingTemplateId;
   summary: string;
   attendees: string[];
   agenda: string[];
@@ -74,6 +96,7 @@ export interface MeetingNotes {
   risks: CitedItem[];
   openQuestions: CitedItem[];
   actionItems: ActionItem[];
+  templateSections?: TemplateSection[];
   privacyRedactions?: number;
   agentPipeline?: string[];
   generatedBy: "gemini" | "openai" | "groq" | "8-agent-local";
@@ -84,6 +107,7 @@ export interface Meeting {
   id: string;
   shareId: string;
   title: string;
+  templateId?: MeetingTemplateId;
   createdAt: string;
   endedAt?: string;
   consentGivenAt?: string;
@@ -115,7 +139,7 @@ export interface ApiKeysConfig {
 
 export interface WebhookLogEntry {
   id: string;
-  provider: "jira" | "azure_devops" | "webhook";
+  provider: "jira" | "azure_devops" | "linear" | "notion" | "webhook";
   url: string;
   actionItemTitle: string;
   statusCode: number;

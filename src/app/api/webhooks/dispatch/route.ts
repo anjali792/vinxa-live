@@ -15,12 +15,36 @@ export async function GET() {
 }
 
 function buildProviderPayload(
-  provider: "jira" | "azure_devops" | "webhook",
+  provider: "jira" | "azure_devops" | "linear" | "notion" | "webhook",
   item: ActionItem,
   meetingTitle: string,
   shareUrl: string,
   projectKey: string
 ): Record<string, unknown> {
+  if (provider === "linear") {
+    return {
+      event: "vinxa.linear.issue.create",
+      teamKey: projectKey || "VINXA",
+      title: item.title,
+      description: `Captured by Vinxa Live in "${meetingTitle}".\nOwner: ${item.assignee}\nDue: ${item.due || "Unspecified"}\nNotes: ${shareUrl}`,
+      priority: item.priority === "High" ? 1 : item.priority === "Medium" ? 2 : 3,
+      labels: ["vinxa-live", "meeting-action"],
+    };
+  }
+
+  if (provider === "notion") {
+    return {
+      event: "vinxa.notion.page.create",
+      properties: {
+        Name: { title: [{ text: { content: item.title } }] },
+        Owner: { rich_text: [{ text: { content: item.assignee } }] },
+        Priority: { select: { name: item.priority } },
+        Meeting: { rich_text: [{ text: { content: meetingTitle } }] },
+        NotesURL: { url: shareUrl || null },
+      },
+    };
+  }
+
   if (provider === "jira") {
     return {
       event: "vinxa.action_item.created",
@@ -74,7 +98,7 @@ function buildProviderPayload(
 export async function POST(req: Request) {
   try {
     const body = (await req.json()) as {
-      provider: "jira" | "azure_devops" | "webhook";
+      provider: "jira" | "azure_devops" | "linear" | "notion" | "webhook";
       webhookUrl?: string;
       projectKey?: string;
       meetingId?: string;

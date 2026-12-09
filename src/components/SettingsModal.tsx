@@ -19,7 +19,12 @@ interface SettingsModalProps {
   onClose: () => void;
   apiKeys: ApiKeysConfig;
   webhookConfig: WebhookConfig;
-  onSave: (keys: ApiKeysConfig, webhooks: WebhookConfig) => void;
+  customGlossary?: string;
+  onSave: (
+    keys: ApiKeysConfig,
+    webhooks: WebhookConfig,
+    glossary: string
+  ) => void;
 }
 
 export function SettingsModal({
@@ -27,10 +32,12 @@ export function SettingsModal({
   onClose,
   apiKeys,
   webhookConfig,
+  customGlossary = "Vinxa, Gnani, Velloe",
   onSave,
 }: SettingsModalProps) {
   const [keys, setKeys] = useState<ApiKeysConfig>(apiKeys);
   const [webhooks, setWebhooks] = useState<WebhookConfig>(webhookConfig);
+  const [glossary, setGlossary] = useState(customGlossary);
   const [logs, setLogs] = useState<WebhookLogEntry[]>([]);
   const [activeTab, setActiveTab] = useState<
     "keys" | "webhooks" | "logs" | "embed"
@@ -40,7 +47,8 @@ export function SettingsModal({
   useEffect(() => {
     setKeys(apiKeys);
     setWebhooks(webhookConfig);
-  }, [apiKeys, webhookConfig, open]);
+    setGlossary(customGlossary);
+  }, [apiKeys, webhookConfig, customGlossary, open]);
 
   useEffect(() => {
     if (open && activeTab === "logs") {
@@ -268,6 +276,20 @@ export function SettingsModal({
                   />
                 </div>
               </div>
+
+              <div>
+                <label className="mb-1.5 block text-xs font-medium text-zinc-300">
+                  Custom Vocabulary / Glossary (Cleaner Agent auto-corrects
+                  names &amp; brand terms)
+                </label>
+                <input
+                  type="text"
+                  value={glossary}
+                  onChange={(e) => setGlossary(e.target.value)}
+                  placeholder="Vinxa, Gnani, Velloe, Razorpay, MEDDIC"
+                  className="w-full rounded-lg border border-zinc-800 bg-obsidian-950 px-3 py-2 text-sm text-zinc-100 placeholder-zinc-600 focus:border-emerald-500 focus:outline-none"
+                />
+              </div>
             </div>
           )}
 
@@ -359,7 +381,7 @@ export function SettingsModal({
           </button>
           <button
             onClick={() => {
-              onSave(keys, webhooks);
+              onSave(keys, webhooks, glossary);
               onClose();
             }}
             className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-4 py-2 text-xs font-semibold text-obsidian-950 hover:bg-emerald-400"

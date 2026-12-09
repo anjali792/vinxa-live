@@ -7,6 +7,7 @@ import {
   BarChart3,
   Bookmark,
   Bot,
+  CalendarClock,
   Check,
   CheckCircle2,
   ClipboardCopy,
@@ -28,6 +29,7 @@ import {
   Minimize2,
   Monitor,
   Pause,
+  Pencil,
   PhoneCall,
   PictureInPicture2,
   Play,
@@ -42,6 +44,7 @@ import {
   Sparkles,
   Square,
   Trash2,
+  TrendingUp,
   Users,
   Video,
   Volume2,
@@ -66,6 +69,7 @@ import type {
   HighlightMoment,
   LiveRunningNotes,
   Meeting,
+  MeetingTemplateId,
   TranscriptLine,
   WebhookConfig,
 } from "@/lib/types";
@@ -80,6 +84,18 @@ import {
   PrivacyDashboardModal,
 } from "./AgentsPrivacyViews";
 import { IntegratedCallPanel } from "./IntegratedCallPanel";
+import { UpcomingCallsModal } from "./UpcomingCallsModal";
+
+const CLIENT_MEETING_TEMPLATES: Array<{
+  id: MeetingTemplateId;
+  label: string;
+}> = [
+  { id: "general", label: "General Sync" },
+  { id: "sales", label: "Sales (MEDDIC)" },
+  { id: "standup", label: "Tech Standup" },
+  { id: "interview", label: "Interview" },
+  { id: "one_on_one", label: "1-on-1" },
+];
 
 const SPEAKER_PALETTE: Record<string, { badge: string; dot: string; bar: string }> = {
   speaker_1: {
@@ -224,6 +240,10 @@ export function LiveStudio({
   const [connectorOpen, setConnectorOpen] = useState(false);
   const [agentsOpen, setAgentsOpen] = useState(false);
   const [privacyOpen, setPrivacyOpen] = useState(false);
+  const [upcomingOpen, setUpcomingOpen] = useState(false);
+  const [customGlossary, setCustomGlossary] = useState("Vinxa, Gnani, Velloe");
+  const [editingLineId, setEditingLineId] = useState<string | null>(null);
+  const [editingLineText, setEditingLineText] = useState("");
   const [consentPending, setConsentPending] = useState<{
     title?: string;
     sourceMode?: AudioSourceMode;
@@ -292,6 +312,8 @@ export function LiveStudio({
       if (savedKeys) setApiKeys(JSON.parse(savedKeys));
       const savedWebhooks = localStorage.getItem("vinxa_webhooks");
       if (savedWebhooks) setWebhookConfig(JSON.parse(savedWebhooks));
+      const savedGlossary = localStorage.getItem("vinxa_glossary");
+      if (savedGlossary) setCustomGlossary(savedGlossary);
     } catch {
       // ignore storage errors
     }
@@ -420,6 +442,8 @@ export function LiveStudio({
             title: saved.title,
             transcript: saved.transcript,
             apiKeys,
+            templateId: saved.templateId || "general",
+            customGlossary,
           }),
         });
         if (res.ok) {
@@ -437,7 +461,7 @@ export function LiveStudio({
         setIsSummarizing(false);
       }
     },
-    [apiKeys, persistMeeting, showToast]
+    [apiKeys, customGlossary, persistMeeting, showToast]
   );
 
   const highlightCurrentMoment = useCallback(
@@ -832,7 +856,7 @@ export function LiveStudio({
   };
 
   const handleDispatchWebhook = async (
-    provider: "jira" | "azure_devops" | "webhook",
+    provider: "jira" | "azure_devops" | "linear" | "notion" | "webhook",
     items: ActionItem[]
   ) => {
     if (items.length === 0) return;
@@ -874,6 +898,10 @@ export function LiveStudio({
             ? "Azure DevOps"
             : provider === "jira"
             ? "Jira"
+            : provider === "linear"
+            ? "Linear"
+            : provider === "notion"
+            ? "Notion"
             : "Webhook"
         }`
       );
@@ -1395,6 +1423,16 @@ export function LiveStudio({
             <button
               onClick={() => {
                 setMobileMenuOpen(false);
+                setUpcomingOpen(true);
+              }}
+              className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-xs font-medium text-zinc-300 transition hover:bg-obsidian-850 hover:text-white"
+            >
+              <CalendarClock className="h-3.5 w-3.5 text-zinc-400" />
+              Today&apos;s Calls
+            </button>
+            <button
+              onClick={() => {
+                setMobileMenuOpen(false);
                 setQaPrefill(undefined);
                 setQaOpen(true);
               }}
@@ -1507,6 +1545,26 @@ export function LiveStudio({
               <span className="hidden rounded-lg border border-zinc-800 bg-obsidian-900 px-2.5 py-1 font-mono text-xs text-zinc-300 sm:inline-block">
                 {formatDuration(elapsedMs)}
               </span>
+              <select
+                disabled={liveBusy}
+                value={activeMeeting.templateId || "general"}
+                onChange={(e) => {
+                  const nextTpl = e.target.value as MeetingTemplateId;
+                  const updated = { ...activeMeeting, templateId: nextTpl };
+                  setActiveMeeting(updated);
+                  if (updated.notes && updated.transcript.length > 0) {
+                    generateNotesForMeeting(updated);
+                  }
+                }}
+                title="Choose AI Note Template"
+                className="rounded-lg border border-zinc-800 bg-obsidian-900 px-2.5 py-1 text-xs font-medium text-zinc-200 focus:border-emerald-500/50 focus:outline-none disabled:opacity-50"
+              >
+                {CLIENT_MEETING_TEMPLATES.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    Template: {t.label}
+                  </option>
+                ))}
+              </select>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
@@ -1890,6 +1948,16 @@ export function LiveStudio({
 
                             <div className="flex items-center gap-1 opacity-0 transition group-hover:opacity-100">
                               <button
+                                onClick={() => {
+                                  setEditingLineId(line.id);
+                                  setEditingLineText(line.text);
+                                }}
+                                title="Edit transcript line"
+                                className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+                              >
+                                <Pencil className="h-3.5 w-3.5" />
+                              </button>
+                              <button
                                 onClick={() =>
                                   highlightCurrentMoment("Important", line)
                                 }
@@ -1909,9 +1977,55 @@ export function LiveStudio({
                               </button>
                             </div>
                           </div>
-                          <p className="text-sm leading-relaxed text-zinc-100">
-                            {line.text}
-                          </p>
+                          {editingLineId === line.id ? (
+                            <form
+                              onSubmit={async (e) => {
+                                e.preventDefault();
+                                const nextTranscript =
+                                  activeMeeting.transcript.map((l) =>
+                                    l.id === line.id
+                                      ? { ...l, text: editingLineText.trim() || l.text }
+                                      : l
+                                  );
+                                const updated = {
+                                  ...activeMeeting,
+                                  transcript: nextTranscript,
+                                };
+                                setActiveMeeting(updated);
+                                setEditingLineId(null);
+                                await persistMeeting(updated);
+                                showToast("Transcript line updated");
+                              }}
+                              className="mt-1 flex gap-2"
+                            >
+                              <input
+                                type="text"
+                                autoFocus
+                                value={editingLineText}
+                                onChange={(e) =>
+                                  setEditingLineText(e.target.value)
+                                }
+                                className="flex-1 rounded-lg border border-emerald-500/50 bg-obsidian-950 px-2.5 py-1 text-xs text-white focus:outline-none"
+                              />
+                              <button
+                                type="submit"
+                                className="rounded-lg bg-emerald-500 px-2.5 py-1 text-[11px] font-semibold text-zinc-950"
+                              >
+                                Save
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setEditingLineId(null)}
+                                className="rounded-lg border border-zinc-700 px-2 py-1 text-[11px] text-zinc-300"
+                              >
+                                Cancel
+                              </button>
+                            </form>
+                          ) : (
+                            <p className="text-sm leading-relaxed text-zinc-100">
+                              {line.text}
+                            </p>
+                          )}
                         </div>
                       );
                     })}
@@ -2122,6 +2236,84 @@ export function LiveStudio({
                     </div>
                   ) : activeMeeting.notes ? (
                     <>
+                      {/* Meeting Intelligence Scoreboard (Clarity, Sentiment, Coaching) */}
+                      <div className="grid grid-cols-3 gap-2 rounded-2xl border border-zinc-800 bg-obsidian-900 p-3">
+                        <div className="rounded-xl bg-obsidian-950 p-2.5">
+                          <p className="flex items-center gap-1 text-[10px] font-medium uppercase tracking-wider text-zinc-500">
+                            <TrendingUp className="h-3 w-3 text-emerald-400" />
+                            Clarity Score
+                          </p>
+                          <p className="mt-1 font-mono text-base font-bold text-white">
+                            {analytics.clarityScore}
+                            <span className="text-xs font-normal text-zinc-500">
+                              /100
+                            </span>
+                          </p>
+                        </div>
+                        <div className="rounded-xl bg-obsidian-950 p-2.5">
+                          <p className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
+                            Call Tone
+                          </p>
+                          <p
+                            className={`mt-1 text-xs font-semibold ${
+                              analytics.sentiment === "Risk-Alert"
+                                ? "text-amber-300"
+                                : analytics.sentiment === "Positive"
+                                ? "text-emerald-300"
+                                : "text-zinc-200"
+                            }`}
+                          >
+                            {analytics.sentiment}
+                          </p>
+                          <p className="text-[10px] text-zinc-500">
+                            {analytics.fillerWordsCount} filler(s) cleaned
+                          </p>
+                        </div>
+                        <div className="rounded-xl bg-obsidian-950 p-2.5">
+                          <p className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
+                            Turn Coach
+                          </p>
+                          <p className="mt-1 line-clamp-2 text-[11px] font-medium text-zinc-200">
+                            {analytics.balanceAdvice}
+                          </p>
+                        </div>
+                      </div>
+
+                      {/* Template-Specific Sections (Sales MEDDIC / Standup / Interview / 1-on-1) */}
+                      {activeMeeting.notes.templateSections &&
+                        activeMeeting.notes.templateSections.length > 0 && (
+                          <div className="space-y-2.5 rounded-2xl border border-emerald-500/20 bg-obsidian-900 p-4">
+                            <p className="text-[10px] font-semibold uppercase tracking-wider text-emerald-300">
+                              {
+                                CLIENT_MEETING_TEMPLATES.find(
+                                  (t) =>
+                                    t.id ===
+                                    (activeMeeting.notes?.templateId ||
+                                      "general")
+                                )?.label
+                              }{" "}
+                              Framework
+                            </p>
+                            {activeMeeting.notes.templateSections.map(
+                              (sec, idx) => (
+                                <div
+                                  key={idx}
+                                  className="rounded-xl bg-obsidian-950 p-3"
+                                >
+                                  <p className="mb-1.5 text-xs font-semibold text-white">
+                                    {sec.heading}
+                                  </p>
+                                  <ul className="space-y-1 text-xs text-zinc-300">
+                                    {sec.bullets.map((b, bIdx) => (
+                                      <li key={bIdx}>• {b}</li>
+                                    ))}
+                                  </ul>
+                                </div>
+                              )
+                            )}
+                          </div>
+                        )}
+
                       {/* Summary, Attendees & Agenda */}
                       <div className="space-y-3 rounded-2xl border border-zinc-800 bg-obsidian-900 p-4">
                         <div className="flex items-center justify-between">
@@ -2366,6 +2558,28 @@ export function LiveStudio({
                                       className="rounded border border-zinc-800 bg-obsidian-900 px-2 py-0.5 text-[10px] font-medium text-zinc-300 hover:border-zinc-600 hover:text-white"
                                     >
                                       Send to ADO
+                                    </button>
+                                    <button
+                                      disabled={
+                                        dispatchingId === `${item.id}-linear`
+                                      }
+                                      onClick={() =>
+                                        handleDispatchWebhook("linear", [item])
+                                      }
+                                      className="rounded border border-zinc-800 bg-obsidian-900 px-2 py-0.5 text-[10px] font-medium text-zinc-300 hover:border-zinc-600 hover:text-white"
+                                    >
+                                      Linear
+                                    </button>
+                                    <button
+                                      disabled={
+                                        dispatchingId === `${item.id}-notion`
+                                      }
+                                      onClick={() =>
+                                        handleDispatchWebhook("notion", [item])
+                                      }
+                                      className="rounded border border-zinc-800 bg-obsidian-900 px-2 py-0.5 text-[10px] font-medium text-zinc-300 hover:border-zinc-600 hover:text-white"
+                                    >
+                                      Notion
                                     </button>
                                   </div>
                                   {item.dispatchedTo &&
@@ -2733,12 +2947,41 @@ export function LiveStudio({
         onClose={() => setSettingsOpen(false)}
         apiKeys={apiKeys}
         webhookConfig={webhookConfig}
-        onSave={(nextKeys, nextWebhooks) => {
+        customGlossary={customGlossary}
+        onSave={(nextKeys, nextWebhooks, nextGlossary) => {
           setApiKeys(nextKeys);
           setWebhookConfig(nextWebhooks);
+          setCustomGlossary(nextGlossary);
           localStorage.setItem("vinxa_api_keys", JSON.stringify(nextKeys));
           localStorage.setItem("vinxa_webhooks", JSON.stringify(nextWebhooks));
+          localStorage.setItem("vinxa_glossary", nextGlossary);
           showToast("Configuration saved");
+        }}
+      />
+
+      <UpcomingCallsModal
+        open={upcomingOpen}
+        onClose={() => setUpcomingOpen(false)}
+        onLaunchCall={(call) => {
+          setActiveMeeting((prev) => ({
+            ...prev,
+            title: call.title,
+            templateId: call.templateId,
+          }));
+          if (call.platform === "Vinxa Call") {
+            setCallRoomDraft(call.urlOrRoom || "team-sync");
+            setCallSetupOpen(true);
+          } else {
+            if (call.urlOrRoom) {
+              window.open(call.urlOrRoom, "_blank", "noopener,noreferrer");
+            }
+            setConsentPending({
+              title: call.title,
+              sourceMode: "both",
+              preferScreenAudio: call.platform !== "Google Meet",
+              openFloatingOverlay: true,
+            });
+          }
         }}
       />
 
