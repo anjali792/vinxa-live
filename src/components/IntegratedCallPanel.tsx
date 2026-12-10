@@ -4,7 +4,9 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Check,
   ClipboardCopy,
+  Globe,
   Info,
+  Loader2,
   Mic,
   MicOff,
   Monitor,
@@ -118,6 +120,9 @@ export function IntegratedCallPanel({
   const [qrOpen, setQrOpen] = useState(false);
   const [showGuide, setShowGuide] = useState(true);
   const [lanIps, setLanIps] = useState<string[]>([]);
+  const [tunnelUrl, setTunnelUrl] = useState<string | null>(null);
+  const [tunnelPassword, setTunnelPassword] = useState<string>("");
+  const [creatingTunnel, setCreatingTunnel] = useState(false);
 
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
@@ -136,17 +141,55 @@ export function IntegratedCallPanel({
 
   remotePeersRef.current = remotePeers;
 
-  const inviteUrl =
-    typeof window !== "undefined"
-      ? `${window.location.origin}/call/${roomId}`
-      : `/call/${roomId}`;
+  const isLocalHost =
+    typeof window !== "undefined" &&
+    (window.location.hostname === "localhost" ||
+      window.location.hostname === "127.0.0.1");
+
+  const inviteUrl = tunnelUrl
+    ? `${tunnelUrl}/call/${roomId}`
+    : typeof window !== "undefined"
+    ? `${window.location.origin}/call/${roomId}`
+    : `/call/${roomId}`;
 
   useEffect(() => {
     fetch("/api/network-info")
       .then((r) => r.json())
       .then((d) => setLanIps(d.lanIps || []))
       .catch(() => {});
+
+    fetch("/api/tunnel")
+      .then((r) => r.json())
+      .then((d) => {
+        if (d.url) {
+          setTunnelUrl(d.url);
+          setTunnelPassword(d.password || "");
+        }
+      })
+      .catch(() => {});
   }, []);
+
+  const createPublicLink = async () => {
+    setCreatingTunnel(true);
+    try {
+      const res = await fetch("/api/tunnel", { method: "POST" });
+      const data = await res.json();
+      if (data.url) {
+        setTunnelUrl(data.url);
+        setTunnelPassword(data.password || "");
+        const full = `${data.url}/call/${roomId}`;
+        await navigator.clipboard.writeText(full).catch(() => {});
+        setCopiedInvite(true);
+        setTimeout(() => setCopiedInvite(false), 2500);
+      } else if (data.error) {
+        setCameraError(`Public link failed: ${data.error}`);
+      }
+    } catch {
+      setCameraError("Could not start public HTTPS link.");
+    } finally {
+      setCreatingTunnel(false);
+    }
+  };
 
   // Always bind localVideoRef whenever camera or screen state updates
   const syncLocalVideoPreview = useCallback(() => {
@@ -267,6 +310,13 @@ export function IntegratedCallPanel({
     startedAtRef.current = Date.now();
 
     const startCallSession = async () => {
+      if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
+        setCameraError(
+          `Browser blocked Mic/Camera because "${window.location.origin}" is HTTP (not localhost or HTTPS). Use the Public HTTPS link or deploy to Render so Mic & Camera work on another laptop.`
+        );
+        return;
+      }
+
       let stream: MediaStream | null = null;
       try {
         stream = await navigator.mediaDevices.getUserMedia({
@@ -688,6 +738,20 @@ export function IntegratedCallPanel({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
+          {isLocalHost && !tunnelUrl && (
+            <button
+              disabled={creatingTunnel}
+              onClick={createPublicLink}
+              className="flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-50"
+            >
+              {creatingTunnel ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <Globe className="h-3 w-3" />
+              )}
+              {creatingTunnel ? "Creating Link..." : "Create Friend Link (HTTPS)"}
+            </button>
+          )}
           <button
             onClick={() => setShowGuide((v) => !v)}
             className="flex items-center gap-1 rounded-lg border border-zinc-700 bg-obsidian-950 px-2 py-1 text-[10px] text-zinc-300 hover:border-zinc-500"
@@ -708,7 +772,11 @@ export function IntegratedCallPanel({
             ) : (
               <ClipboardCopy className="h-3 w-3" />
             )}
-            {copiedInvite ? "Copied!" : "Copy Invite Link"}
+            {copiedInvite
+              ? "Copied!"
+              : tunnelUrl
+              ? "Copy Public Link"
+              : "Copy Invite Link"}
           </button>
           <button
             onClick={() => setQrOpen(true)}
@@ -726,21 +794,53 @@ export function IntegratedCallPanel({
           <div className="flex items-start gap-2">
             <UserPlus className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
             <div className="space-y-1">
-              <p>
-                <strong>Kisi ko call karne ke liye:</strong>{" "}
-                <span className="font-mono text-emerald-300">{inviteUrl}</span>{" "}
-                copy karke doosre Chrome/Edge tab ya teammate ko bhejein (ya
-                unhe Studio mein Room Code{" "}
-                <code className="rounded bg-zinc-800 px-1 font-mono text-white">
-                  {roomId}
-                </code>{" "}
-                enter karke <strong>Join</strong> karne bolein).
-              </p>
-              {lanIps.length > 0 && (
-                <p className="text-[10px] text-zinc-500">
-                  Same Wi-Fi LAN IP: http://{lanIps[0]}:3000/call/{roomId} (note:
-                  remote device par mic/camera ke liye Chrome mein HTTPS ya
-                  ngrok/tunnel link chahiye hota hai).
+              {tunnelUrl ? (
+                <>
+                  <p>
+                    <strong className="text-emerald-300">
+                      Public HTTPS Link Ready (works on any laptop/phone):
+                    </strong>{" "}
+                    <span className="font-mono text-emerald-300">
+                      {inviteUrl}
+                    </span>
+                  </p>
+                  {tunnelPassword && (
+                    <p className="text-[10px] text-zinc-400">
+                      If friend sees a 1-time Tunnel Password screen, enter:{" "}
+                      <code className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-white">
+                        {tunnelPassword}
+                      </code>
+                    </p>
+                  )}
+                </>
+              ) : isLocalHost ? (
+                <>
+                  <p>
+                    <strong className="text-amber-300">Important:</strong>{" "}
+                    <code className="rounded bg-zinc-800 px-1 font-mono text-zinc-200">
+                      localhost:3000
+                    </code>{" "}
+                    sirf isi laptop ke 2nd tab mein khulta hai. Doosre laptop
+                    par bhejne par{" "}
+                    <code className="font-mono text-red-300">
+                      ERR_CONNECTION_REFUSED
+                    </code>{" "}
+                    aayega — isliye upar{" "}
+                    <strong className="text-emerald-300">
+                      Create Friend Link (HTTPS)
+                    </strong>{" "}
+                    dabakar public link banayein (ya Render par deploy karein).
+                  </p>
+                  {lanIps.length > 0 && (
+                    <p className="text-[10px] text-zinc-500">
+                      Same Wi-Fi LAN IP: http://{lanIps[0]}:3000/call/{roomId}
+                    </p>
+                  )}
+                </>
+              ) : (
+                <p>
+                  <strong>Share this Call Link:</strong>{" "}
+                  <span className="font-mono text-emerald-300">{inviteUrl}</span>
                 </p>
               )}
             </div>
