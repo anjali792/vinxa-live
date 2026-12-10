@@ -1,68 +1,130 @@
+import fs from "node:fs";
+import path from "node:path";
+import { spawn, type ChildProcess } from "node:child_process";
 import { NextResponse } from "next/server";
-import localtunnel from "localtunnel";
 
 export const dynamic = "force-dynamic";
 
 interface GlobalTunnelState {
-  tunnel?: { url: string; close: () => void } | null;
+  proc?: ChildProcess | null;
   url?: string;
-  password?: string;
+  ready?: boolean;
 }
 
-const g = globalThis as unknown as { __vinxaTunnel?: GlobalTunnelState };
-if (!g.__vinxaTunnel) g.__vinxaTunnel = {};
+const g = globalThis as unknown as { __vinxaCfTunnel?: GlobalTunnelState };
+if (!g.__vinxaCfTunnel) g.__vinxaCfTunnel = {};
 
-async function fetchPublicIp(): Promise<string> {
-  try {
-    const res = await fetch("https://api.ipify.org");
-    if (res.ok) return (await res.text()).trim();
-  } catch {
-    // ignore
+async function ensureCloudflaredBin(): Promise<string> {
+  const cf = await import("cloudflared");
+  const binPath =
+    cf.bin ||
+    path.join(
+      process.cwd(),
+      "node_modules",
+      "cloudflared",
+      "bin",
+      process.platform === "win32" ? "cloudflared.exe" : "cloudflared"
+    );
+  if (!fs.existsSync(binPath)) {
+    await cf.install(binPath);
   }
-  return "";
+  return binPath;
 }
 
 export async function GET() {
-  const state = g.__vinxaTunnel || {};
+  const state = g.__vinxaCfTunnel || {};
   return NextResponse.json({
-    active: Boolean(state.url),
+    active: Boolean(state.url && state.proc),
+    ready: Boolean(state.ready),
     url: state.url || null,
-    password: state.password || "",
+    password: "",
   });
 }
 
 export async function POST() {
   try {
-    const state = g.__vinxaTunnel!;
-    if (state.url && state.tunnel) {
+    const state = g.__vinxaCfTunnel!;
+    if (state.url && state.proc) {
       return NextResponse.json({
         active: true,
+        ready: Boolean(state.ready),
         url: state.url,
-        password: state.password || "",
+        password: "",
       });
     }
 
+    const binPath = await ensureCloudflaredBin();
     const port = parseInt(process.env.PORT || "3000", 10);
-    const [tunnel, password] = await Promise.all([
-      localtunnel({ port }),
-      fetchPublicIp(),
-    ]);
 
-    tunnel.on("close", () => {
-      if (g.__vinxaTunnel) {
-        g.__vinxaTunnel.tunnel = null;
-        g.__vinxaTunnel.url = undefined;
-      }
+    const url = await new Promise<string>((resolve, reject) => {
+      const proc = spawn(
+        binPath,
+        ["tunnel", "--url", `http://127.0.0.1:${port}`],
+        { stdio: ["ignore", "pipe", "pipe"] }
+      );
+      state.proc = proc;
+      let foundUrl = "";
+      let settled = false;
+
+      const onData = (chunk: Buffer) => {
+        const text = chunk.toString();
+        const m = text.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/);
+        if (m && !foundUrl) {
+          foundUrl = m[0];
+          state.url = foundUrl;
+        }
+        if (
+          foundUrl &&
+          !settled &&
+          text.includes("Registered tunnel connection")
+        ) {
+          settled = true;
+          resolve(foundUrl);
+        }
+      };
+
+      proc.stdout?.on("data", onData);
+      proc.stderr?.on("data", onData);
+      proc.on("exit", () => {
+        state.proc = null;
+        state.url = undefined;
+        state.ready = false;
+        if (!settled) {
+          settled = true;
+          reject(new Error("Cloudflare tunnel exited unexpectedly"));
+        }
+      });
+
+      setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          if (foundUrl) resolve(foundUrl);
+          else reject(new Error("Timed out waiting for Cloudflare tunnel URL"));
+        }
+      }, 20000);
     });
 
-    state.tunnel = tunnel;
-    state.url = tunnel.url;
-    state.password = password;
+    // Wait briefly in background for trycloudflare DNS propagation
+    state.ready = false;
+    (async () => {
+      for (let i = 0; i < 15; i++) {
+        try {
+          const r = await fetch(url);
+          if (r.ok || r.status < 500) {
+            state.ready = true;
+            break;
+          }
+        } catch {
+          await new Promise((r) => setTimeout(r, 1500));
+        }
+      }
+    })();
 
     return NextResponse.json({
       active: true,
-      url: tunnel.url,
-      password,
+      ready: state.ready,
+      url,
+      password: "",
     });
   } catch (err) {
     return NextResponse.json(
@@ -70,7 +132,7 @@ export async function POST() {
         error:
           err instanceof Error
             ? err.message
-            : "Could not start public HTTPS tunnel",
+            : "Could not start Cloudflare HTTPS tunnel",
       },
       { status: 500 }
     );
@@ -78,15 +140,16 @@ export async function POST() {
 }
 
 export async function DELETE() {
-  const state = g.__vinxaTunnel;
-  if (state?.tunnel) {
+  const state = g.__vinxaCfTunnel;
+  if (state?.proc) {
     try {
-      state.tunnel.close();
+      state.proc.kill();
     } catch {
       // ignore
     }
-    state.tunnel = null;
+    state.proc = null;
     state.url = undefined;
+    state.ready = false;
   }
   return NextResponse.json({ active: false });
 }

@@ -48,12 +48,20 @@ interface SpeechRecLike {
 
 function RemoteVideoTile({ peer }: { peer: RemotePeer }) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
   const [hasLiveVideo, setHasLiveVideo] = useState(false);
 
   useEffect(() => {
     const stream = peer.stream;
-    if (videoRef.current && stream) {
-      videoRef.current.srcObject = stream;
+    if (stream) {
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+        videoRef.current.play().catch(() => {});
+      }
+      if (audioRef.current) {
+        audioRef.current.srcObject = stream;
+        audioRef.current.play().catch(() => {});
+      }
       const check = () => {
         const vTracks = stream.getVideoTracks();
         setHasLiveVideo(
@@ -70,9 +78,11 @@ function RemoteVideoTile({ peer }: { peer: RemotePeer }) {
 
   return (
     <div className="relative flex aspect-video items-center justify-center overflow-hidden rounded-xl border border-zinc-800 bg-obsidian-950">
+      <audio ref={audioRef} autoPlay playsInline className="hidden" />
       <video
         ref={videoRef}
         autoPlay
+        muted
         playsInline
         className={`h-full w-full object-cover ${
           hasLiveVideo ? "block" : "hidden"
@@ -121,14 +131,20 @@ export function IntegratedCallPanel({
   const [showGuide, setShowGuide] = useState(true);
   const [lanIps, setLanIps] = useState<string[]>([]);
   const [tunnelUrl, setTunnelUrl] = useState<string | null>(null);
-  const [tunnelPassword, setTunnelPassword] = useState<string>("");
+  const [tunnelReady, setTunnelReady] = useState(false);
   const [creatingTunnel, setCreatingTunnel] = useState(false);
+  const [wsStatus, setWsStatus] = useState<"connecting" | "connected" | "error">(
+    "connecting"
+  );
+  const [iceStatus, setIceStatus] = useState<string>("waiting");
 
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
   const screenStreamRef = useRef<MediaStream | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const peerConnsRef = useRef<Map<string, RTCPeerConnection>>(new Map());
+  const pendingIceRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
+  const remoteStreamsRef = useRef<Map<string, MediaStream>>(new Map());
   const peerIdRef = useRef(`peer-${Math.random().toString(36).slice(2, 8)}`);
   const startedAtRef = useRef<number>(Date.now());
   const recognitionRef = useRef<SpeechRecLike | null>(null);
@@ -163,11 +179,27 @@ export function IntegratedCallPanel({
       .then((d) => {
         if (d.url) {
           setTunnelUrl(d.url);
-          setTunnelPassword(d.password || "");
+          setTunnelReady(Boolean(d.ready));
         }
       })
       .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    if (!tunnelUrl || tunnelReady) return;
+    const id = setInterval(async () => {
+      try {
+        const res = await fetch("/api/tunnel");
+        const data = await res.json();
+        if (data.ready) {
+          setTunnelReady(true);
+        }
+      } catch {
+        // ignore
+      }
+    }, 2000);
+    return () => clearInterval(id);
+  }, [tunnelUrl, tunnelReady]);
 
   const createPublicLink = async () => {
     setCreatingTunnel(true);
@@ -176,7 +208,7 @@ export function IntegratedCallPanel({
       const data = await res.json();
       if (data.url) {
         setTunnelUrl(data.url);
-        setTunnelPassword(data.password || "");
+        setTunnelReady(Boolean(data.ready));
         const full = `${data.url}/call/${roomId}`;
         await navigator.clipboard.writeText(full).catch(() => {});
         setCopiedInvite(true);
@@ -220,13 +252,34 @@ export function IntegratedCallPanel({
     }
   }, []);
 
+  const flushPendingIce = useCallback(
+    async (peerId: string, pc: RTCPeerConnection) => {
+      const queued = pendingIceRef.current.get(peerId) || [];
+      if (queued.length === 0) return;
+      pendingIceRef.current.delete(peerId);
+      for (const candidate of queued) {
+        try {
+          await pc.addIceCandidate(new RTCIceCandidate(candidate));
+        } catch {
+          // ignore stale candidate
+        }
+      }
+    },
+    []
+  );
+
   const createPeerConnection = useCallback(
     (targetPeerId: string, targetName: string, isInitiator: boolean) => {
       const existing = peerConnsRef.current.get(targetPeerId);
       if (existing) existing.close();
 
       const pc = new RTCPeerConnection({
-        iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
+        iceServers: [
+          { urls: "stun:stun.l.google.com:19302" },
+          { urls: "stun:stun1.l.google.com:19302" },
+          { urls: "stun:stun2.l.google.com:19302" },
+          { urls: "stun:stun.cloudflare.com:3478" },
+        ],
       });
 
       if (localStreamRef.current) {
@@ -234,6 +287,13 @@ export function IntegratedCallPanel({
           pc.addTrack(track, localStreamRef.current!);
         });
       }
+
+      pc.oniceconnectionstatechange = () => {
+        setIceStatus(pc.iceConnectionState);
+        if (pc.iceConnectionState === "failed") {
+          pc.restartIce();
+        }
+      };
 
       pc.onicecandidate = (ev) => {
         if (ev.candidate && wsRef.current?.readyState === WebSocket.OPEN) {
@@ -250,8 +310,13 @@ export function IntegratedCallPanel({
       };
 
       pc.ontrack = (ev) => {
-        const remoteStream = ev.streams[0];
-        if (!remoteStream) return;
+        let remoteStream = ev.streams[0];
+        if (!remoteStream) {
+          remoteStream =
+            remoteStreamsRef.current.get(targetPeerId) || new MediaStream();
+          remoteStream.addTrack(ev.track);
+        }
+        remoteStreamsRef.current.set(targetPeerId, remoteStream);
         connectAudioToMixer(remoteStream);
         setRemotePeers((prev) => {
           const exists = prev.some((p) => p.peerId === targetPeerId);
@@ -404,6 +469,7 @@ export function IntegratedCallPanel({
       wsRef.current = ws;
 
       ws.onopen = () => {
+        setWsStatus("connected");
         ws.send(
           JSON.stringify({
             type: "room_join",
@@ -412,6 +478,11 @@ export function IntegratedCallPanel({
             displayName,
           })
         );
+      };
+
+      ws.onerror = () => setWsStatus("error");
+      ws.onclose = () => {
+        if (activeRef.current) setWsStatus("error");
       };
 
       ws.onmessage = async (ev) => {
@@ -426,6 +497,8 @@ export function IntegratedCallPanel({
           } else if (msg.type === "peer_left") {
             peerConnsRef.current.get(msg.peerId)?.close();
             peerConnsRef.current.delete(msg.peerId);
+            pendingIceRef.current.delete(msg.peerId);
+            remoteStreamsRef.current.delete(msg.peerId);
             setRemotePeers((prev) =>
               prev.filter((p) => p.peerId !== msg.peerId)
             );
@@ -438,6 +511,7 @@ export function IntegratedCallPanel({
             await pc.setRemoteDescription(
               new RTCSessionDescription(msg.payload)
             );
+            await flushPendingIce(msg.fromPeerId, pc);
             const answer = await pc.createAnswer();
             await pc.setLocalDescription(answer);
             ws.send(
@@ -455,11 +529,16 @@ export function IntegratedCallPanel({
               await pc.setRemoteDescription(
                 new RTCSessionDescription(msg.payload)
               );
+              await flushPendingIce(msg.fromPeerId, pc);
             }
           } else if (msg.type === "webrtc_ice") {
             const pc = peerConnsRef.current.get(msg.fromPeerId);
-            if (pc && msg.payload) {
+            if (pc && pc.remoteDescription && msg.payload) {
               await pc.addIceCandidate(new RTCIceCandidate(msg.payload));
+            } else if (msg.payload) {
+              const list = pendingIceRef.current.get(msg.fromPeerId) || [];
+              list.push(msg.payload);
+              pendingIceRef.current.set(msg.fromPeerId, list);
             }
           } else if (msg.type === "room_transcript" && msg.line) {
             onInterimLine("", "");
@@ -735,6 +814,22 @@ export function IntegratedCallPanel({
             <Users className="mr-1 inline h-2.5 w-2.5" />
             {remotePeers.length + 1} in call
           </span>
+          <span
+            className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
+              wsStatus === "connected"
+                ? "bg-emerald-500/15 text-emerald-300"
+                : wsStatus === "error"
+                ? "bg-red-500/15 text-red-300"
+                : "bg-zinc-800 text-zinc-400"
+            }`}
+          >
+            WS: {wsStatus}
+          </span>
+          {remotePeers.length > 0 && (
+            <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">
+              ICE: {iceStatus}
+            </span>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
@@ -798,20 +893,19 @@ export function IntegratedCallPanel({
                 <>
                   <p>
                     <strong className="text-emerald-300">
-                      Public HTTPS Link Ready (works on any laptop/phone):
+                      {tunnelReady
+                        ? "Public HTTPS Link Ready (send to friend's laptop/phone):"
+                        : "Warming up Cloudflare DNS (~15s)..."}
                     </strong>{" "}
                     <span className="font-mono text-emerald-300">
                       {inviteUrl}
                     </span>
                   </p>
-                  {tunnelPassword && (
-                    <p className="text-[10px] text-zinc-400">
-                      If friend sees a 1-time Tunnel Password screen, enter:{" "}
-                      <code className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-white">
-                        {tunnelPassword}
-                      </code>
-                    </p>
-                  )}
+                  <p className="text-[10px] text-zinc-400">
+                    {tunnelReady
+                      ? "Zero password needed — friend can open directly with Mic, Camera & WebRTC."
+                      : "Wait a few seconds until status says Ready before your friend opens the link."}
+                  </p>
                 </>
               ) : isLocalHost ? (
                 <>
